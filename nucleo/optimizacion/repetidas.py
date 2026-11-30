@@ -17,9 +17,18 @@ de sus operandos o la variable que guarda su valor (pág. 10 del PDF).
 Además, si se repite exactamente la misma asignación (misma variable,
 mismo valor) sin cambios de por medio, la segunda se elimina.
 
+Las llamadas a funciones SIN EFECTOS también se consideran
+instrucciones repetibles, tengan o no parámetros:
+    QdZ = QsumaZ(QaZ, QbZ);   QeZ = QsumaZ(QaZ, QbZ);
+    QdZ = QcincoZ();          QeZ = QcincoZ();
+Una función no tiene efectos si no modifica variables externas (solo
+sus parámetros y locales) y solo llama a funciones sin efectos. Puede
+LEER variables globales: en ese caso la llamada deja de estar
+disponible en cuanto se modifica alguna de ellas.
+
 Reglas de seguridad para reemplazar c por a:
     - a y c son del mismo tipo.
-    - La expresión no contiene llamadas a función ni arreglos.
+    - La expresión no contiene arreglos ni llamadas a funciones no puras.
     - a no se modifica antes de los usos de c que se reemplazan.
     - Los usos de c se reemplazan hasta que c se vuelve a asignar. Si eso
       no ocurre en el mismo bloque (p. ej. c es global y la repetición
@@ -49,6 +58,10 @@ class _Repetidas:
     def __init__(self, programa, cambios):
         self.cambios = cambios
         self.refs = _referencias_por_funcion(programa)
+        # {función sin efectos: variables externas que lee}
+        self.sin_efectos = _funciones_sin_efectos(programa)
+        # Puras: además no leen nada externo
+        self.puras = {f for f, leidas in self.sin_efectos.items() if not leidas}
         self.ambitos = [{}]     # pila de {nombre: tipo}
         # Bloques que contienen al actual: (sentencias, índice_del_if,
         # es_global, ámbito). None marca el inicio del cuerpo de una función.
@@ -70,7 +83,7 @@ class _Repetidas:
                 self.ambitos.pop()
 
             elif isinstance(s, (If, Bloque)):
-                if isinstance(s, If) and llamadas_en(s.cond):
+                if isinstance(s, If) and self._impuras(s.cond):
                     disponibles.clear()
                 self.exteriores.append((sentencias, idx, es_global, self.ambitos[-1]))
                 if isinstance(s, If):
@@ -93,7 +106,7 @@ class _Repetidas:
                     continue  # la instrucción se eliminó
 
             else:  # return / otra
-                if llamadas_en(s.tokens):
+                if self._impuras(s.tokens):
                     disponibles.clear()
                 elif any(es_asignacion_op(t) for t in s.tokens):
                     for t in s.tokens:
@@ -114,8 +127,22 @@ class _Repetidas:
     def _despues_de_compuesta(self, s, disponibles):
         for nombre in asignaciones_en(s):
             _invalidar(disponibles, nombre)
-        if any(llamadas_en(lista) for lista in listas_de_tokens(s)):
+        if any(self._impuras(lista) for lista in listas_de_tokens(s)):
             disponibles.clear()
+
+    def _impuras(self, tokens):
+        """Funciones llamadas que pueden modificar variables."""
+        return llamadas_en(tokens) - set(self.sin_efectos)
+
+    def _no_puras(self, tokens):
+        """Funciones llamadas que pueden leer o modificar variables externas."""
+        return llamadas_en(tokens) - self.puras
+
+    def _externas_leidas(self, expr):
+        leidas = set()
+        for f in llamadas_en(expr):
+            leidas |= self.sin_efectos.get(f, set())
+        return leidas
 
     # -----------------------------------------------------
     # Asignación: x = expresión ;
@@ -127,14 +154,17 @@ class _Repetidas:
         if not expr:
             return False
 
-        if llamadas_en(expr):
+        if self._impuras(expr):
             disponibles.clear()
             return False
         if any(t.tipo == "delim" and t.lexema in ("[", "]") for t in expr):
             _invalidar(disponibles, x)
             return False
 
-        clave = tuple(t.lexema for t in expr)
+        # Las variables globales que leen las funciones llamadas forman
+        # parte de la clave: al modificarse, la llamada deja de estar disponible.
+        externas = self._externas_leidas(expr)
+        clave = tuple(t.lexema for t in expr) + tuple(sorted(externas))
         previo = disponibles.get(clave)
 
         if previo is not None:
@@ -150,7 +180,8 @@ class _Repetidas:
                 return True
 
             # Otra variable con la misma operación (Opción 1 del PDF)
-            if any(t.tipo == "op" for t in expr) and self._mismo_tipo(x, poseedor):
+            if ((any(t.tipo == "op" for t in expr) or llamadas_en(expr))
+                    and self._mismo_tipo(x, poseedor)):
                 plan = self._planear_sustitucion(sentencias, idx, x, poseedor, es_global)
                 if plan is not None:
                     self._aplicar_sustitucion(s, sentencia_previa, x, poseedor, plan)
@@ -159,7 +190,7 @@ class _Repetidas:
 
         # Instrucción normal: x cambia de valor
         _invalidar(disponibles, x)
-        ids_expr = {t.lexema for t in expr if t.tipo == "id"}
+        ids_expr = {t.lexema for t in expr if t.tipo == "id"} | externas
         if x not in ids_expr:
             disponibles[clave] = (x, s)
         return False
@@ -180,7 +211,7 @@ class _Repetidas:
 
             # Una función llamada aquí no debe leer/modificar x ni poseedor
             for lista in listas_de_tokens(s):
-                for f in llamadas_en(lista):
+                for f in self._no_puras(lista):
                     if self.refs.get(f, set()) & involucradas:
                         return None
 
@@ -245,7 +276,7 @@ class _Repetidas:
             if isinstance(s, Funcion):
                 continue
             for lista in listas_de_tokens(s):
-                for f in llamadas_en(lista):
+                for f in self._no_puras(lista):
                     if x in self.refs.get(f, set()):
                         return "leida"
             if isinstance(s, Simple):
@@ -340,3 +371,54 @@ def _referencias_por_funcion(programa):
                     usados[f] |= usados[g]
                     cambio = True
     return usados
+
+
+
+def _funciones_sin_efectos(programa):
+    """
+    {nombre: variables externas que lee} para cada función que no
+    modifica variables externas, no contiene funciones anidadas y solo
+    llama a funciones sin efectos. Lo que leen las funciones llamadas se
+    suma de forma transitiva.
+    """
+    funciones = [s for s in recorrer(programa) if isinstance(s, Funcion)]
+    nombres = [f.nombre for f in funciones]
+    leidas = {}
+    llamadas = {}
+    for f in funciones:
+        if nombres.count(f.nombre) != 1:
+            continue  # nombre repetido: no se sabe cuál se llama
+        if any(isinstance(sub, Funcion) for sub in recorrer(f.cuerpo)):
+            continue
+        locales = {nombre for _, nombre in f.parametros()}
+        for sub in f.cuerpo:
+            locales |= declaraciones_en(sub)
+        if any(asignaciones_en(sub) - locales for sub in f.cuerpo):
+            continue  # modifica una variable externa
+        llam = set()
+        externas = set()
+        for sub in f.cuerpo:
+            for lista in listas_de_tokens(sub):
+                llamadas_lista = llamadas_en(lista)
+                llam |= llamadas_lista
+                externas.update(
+                    t.lexema for t in lista
+                    if t.tipo == "id" and t.lexema not in locales
+                    and t.lexema not in llamadas_lista
+                )
+        leidas[f.nombre] = externas
+        llamadas[f.nombre] = llam
+
+    cambio = True
+    while cambio:
+        cambio = False
+        for f in list(leidas):
+            if not llamadas[f] <= set(leidas):
+                del leidas[f]
+                cambio = True
+                continue
+            for g in llamadas[f]:
+                if not leidas[g] <= leidas[f]:
+                    leidas[f] |= leidas[g]
+                    cambio = True
+    return leidas
