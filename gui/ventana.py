@@ -296,8 +296,12 @@ class CompiladorGUI:
         else:
             for linea in texto.split("\n"):
                 if linea and not linea.startswith(" "):
-                    txt.insert("end", linea + "\n", "etiqueta")
-                    continue
+                    # "ET5:  MOV AX, a" -> etiqueta en color y luego la instrucción
+                    etiqueta, _, linea = linea.partition(":")
+                    txt.insert("end", etiqueta + ":", "etiqueta")
+                    if not linea.strip():
+                        txt.insert("end", "\n")
+                        continue
                 cuerpo = linea.lstrip()
                 mnem, _, resto = cuerpo.partition(" ")
                 txt.insert("end", linea[:len(linea) - len(cuerpo)])
@@ -372,21 +376,14 @@ class CompiladorGUI:
         """
         self._n_optimizaciones = 0
         errores_lex = tokenizador.errores
-        if errores_lex or resultado.errores:
-            n_err = len(resultado.errores) or len(errores_lex)
-            self._mostrar_aviso_optimizado(
-                "No se optimizó: el código tiene errores.\n"
-                "Revisa la pestaña «Tabla de Errores»."
-            )
-            self.notebook.select(1)
-            return analizador, (
-                f"✖ Se detectaron {n_err} error(es) en el código, por lo que no fue "
-                "posible optimizarlo. Doble clic en un error para ir a su renglón.",
-                "error"
-            )
+        n_err = len(resultado.errores) + len(errores_lex)
+
+        # Se optimiza aunque haya errores. Se vuelve a tokenizar conservando
+        # los identificadores inválidos para no perderlos al reimprimir.
+        tokens_opt = Tokenizador(tokenizador.codigo, conservar_invalidos=True).tokenizar()
 
         try:
-            res_opt = optimizar(analizador.tokens)
+            res_opt = optimizar(tokens_opt)
         except Exception as e:
             self._mostrar_aviso_optimizado("Ocurrió un error al optimizar el código.")
             messagebox.showerror("Error al optimizar", str(e))
@@ -404,18 +401,20 @@ class CompiladorGUI:
             self.tabla_cambios.insert("", "end", values=("-", "-", "No se encontraron optimizaciones aplicables"))
         self._n_optimizaciones = len(res_opt.cambios)
         self.notebook.tab(2, text=f"Optimizaciones ({len(res_opt.cambios)})")
-        self.notebook.select(2)
 
         # Re-analizar el código optimizado para generar su triplo
-        tokenizador_opt = Tokenizador(res_opt.codigo)
-        analizador_opt = Analizador(tokenizador_opt.tokenizar())
-        resultado_opt = analizador_opt.analizar()
-        if tokenizador_opt.errores or resultado_opt.errores:
-            return analizador, (
-                "⚠ El código optimizado presenta errores; "
-                "el triplo se generó con el código original.",
-                "aviso"
+        analizador_opt = Analizador(Tokenizador(res_opt.codigo).tokenizar())
+        analizador_opt.analizar()
+
+        if n_err:
+            self.notebook.select(1)
+            return analizador_opt, (
+                f"✖ Se detectaron {n_err} error(es) en el código (se optimizó de todos "
+                f"modos: {self._n_optimizaciones} optimización(es)). "
+                "Doble clic en un error para ir a su renglón.",
+                "error"
             )
+        self.notebook.select(2)
         return analizador_opt, None
 
     # ---------------------------------------------------------
@@ -443,7 +442,12 @@ class CompiladorGUI:
             messagebox.showerror("Error al generar código objeto", str(e))
         else:
             self._mostrar_codigo_objeto("\n".join(lineas_asm))
-            self.notebook.tab(3, text=f"Código Objeto ({sum(1 for l in lineas_asm if l.startswith(' ') and not l.lstrip().startswith(';'))})")
+            n_instr = sum(
+                1 for l in lineas_asm
+                if (l.split(":", 1)[1] if not l.startswith(" ") else l).strip()
+                and not (l.split(":", 1)[1] if not l.startswith(" ") else l).strip().startswith(";")
+            )
+            self.notebook.tab(3, text=f"Código Objeto ({n_instr})")
 
         # Preguntar dónde guardar
         guardar_dentro = messagebox.askyesno(

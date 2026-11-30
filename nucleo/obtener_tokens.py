@@ -49,10 +49,14 @@ class Tokenizador:
     RE_REAL = re.compile(r"\d+\.\d+")
     RE_ENTERO = re.compile(r"\d+")
 
-    def __init__(self, codigo):
+    def __init__(self, codigo, conservar_invalidos=False):
         self.codigo = codigo
         self.tokens = []
         self.errores = []
+        # Si es True, los identificadores inválidos también se agregan como
+        # tokens de tipo "invalido" (lo usa la optimización para no perder
+        # texto al reimprimir un código con errores).
+        self.conservar_invalidos = conservar_invalidos
 
     def tokenizar(self):
         """Recorre el código y genera la lista de tokens."""
@@ -133,6 +137,8 @@ class Tokenizador:
                         num_linea,
                         "Identificador no válido: no sigue el patrón Q...Z ni es palabra reservada"
                     ))
+                    if self.conservar_invalidos:
+                        self.tokens.append(Token("invalido", palabra, num_linea))
                 pos = j
                 continue
 

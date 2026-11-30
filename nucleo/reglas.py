@@ -17,6 +17,7 @@ REGLAS_ARITMETICAS = {
     ("full", "full", "+", "full"): "full",
     ("full", "full", "-", "full"): "full",
     ("full", "full", "*", "full"): "full",
+    ("full", "full", "%", "full"): "full",   # módulo: solo entre enteros
 
     # ---------- royal = full OPA full ----------
     ("royal", "full", "+", "full"): "royal",
@@ -48,7 +49,7 @@ REGLAS_ARITMETICAS = {
 }
 
 REGLAS = {
-    "full":  {"operandos": {"full"},          "operadores": {"+", "-", "*"}},
+    "full":  {"operandos": {"full"},          "operadores": {"+", "-", "*", "%"}},
     "royal": {"operandos": {"full", "royal"}, "operadores": {"+", "-", "*", "/"}},
     "chain": {"operandos": {"chain"},         "operadores": {"+", "-"}},
 }

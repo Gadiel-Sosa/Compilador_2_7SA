@@ -21,9 +21,10 @@ Reglas de seguridad para reemplazar c por a:
     - a y c son del mismo tipo.
     - La expresión no contiene llamadas a función ni arreglos.
     - a no se modifica antes de los usos de c que se reemplazan.
-    - Los usos de c se reemplazan hasta que c se vuelve a asignar; si
-      eso no ocurre en el mismo bloque, c debe ser local a ese bloque
-      (o estar en el nivel global), para no dejar usos fuera sin valor.
+    - Los usos de c se reemplazan hasta que c se vuelve a asignar. Si eso
+      no ocurre en el mismo bloque (p. ej. c es global y la repetición
+      está dentro de un if), c no debe leerse después del bloque antes
+      de volver a asignarse, para no dejar usos sin valor.
     - Ninguna función llamada en medio lee o modifica a ni c.
 """
 
@@ -49,6 +50,9 @@ class _Repetidas:
         self.cambios = cambios
         self.refs = _referencias_por_funcion(programa)
         self.ambitos = [{}]     # pila de {nombre: tipo}
+        # Bloques que contienen al actual: (sentencias, índice_del_if,
+        # es_global, ámbito). None marca el inicio del cuerpo de una función.
+        self.exteriores = []
 
     # -----------------------------------------------------
     # Recorrido de una lista de sentencias (un bloque)
@@ -60,19 +64,22 @@ class _Repetidas:
             if isinstance(s, Funcion):
                 # El cuerpo de una función empieza sin nada conocido
                 self.ambitos.append({nombre: tipo for tipo, nombre in s.parametros()})
+                self.exteriores.append(None)
                 s.cuerpo = self.optimizar_lista(s.cuerpo, {}, es_global=False)
+                self.exteriores.pop()
                 self.ambitos.pop()
 
-            elif isinstance(s, If):
-                if llamadas_en(s.cond):
+            elif isinstance(s, (If, Bloque)):
+                if isinstance(s, If) and llamadas_en(s.cond):
                     disponibles.clear()
-                s.entonces = self._optimizar_subbloque(s.entonces, disponibles)
-                if s.sino is not None:
-                    s.sino = self._optimizar_subbloque(s.sino, disponibles)
-                self._despues_de_compuesta(s, disponibles)
-
-            elif isinstance(s, Bloque):
-                s.cuerpo = self._optimizar_subbloque(s.cuerpo, disponibles)
+                self.exteriores.append((sentencias, idx, es_global, self.ambitos[-1]))
+                if isinstance(s, If):
+                    s.entonces = self._optimizar_subbloque(s.entonces, disponibles)
+                    if s.sino is not None:
+                        s.sino = self._optimizar_subbloque(s.sino, disponibles)
+                else:
+                    s.cuerpo = self._optimizar_subbloque(s.cuerpo, disponibles)
+                self.exteriores.pop()
                 self._despues_de_compuesta(s, disponibles)
 
             elif s.clase == "decl":
@@ -213,7 +220,51 @@ class _Repetidas:
         # Fin del bloque sin reasignar x
         if es_global or x in self.ambitos[-1]:
             return plan
+        # x es de un ámbito exterior: no debe leerse después del bloque
+        # (en los bloques que lo contienen) antes de volver a asignarse.
+        for nivel in reversed(self.exteriores):
+            if nivel is None:
+                return None   # fin de la función: x global podría leerse fuera
+            sentencias_ext, idx_ext, es_global_ext, ambito_ext = nivel
+            estado = self._se_lee_despues(sentencias_ext[idx_ext + 1:], x)
+            if estado == "leida":
+                return None
+            if estado == "reasignada":
+                return plan
+            if es_global_ext or x in ambito_ext:
+                return plan
         return None
+
+    def _se_lee_despues(self, sentencias, x):
+        """
+        'leida'      -> x se lee (o podría leerse) antes de reasignarse
+        'reasignada' -> x recibe un valor nuevo antes de leerse
+        'fin'        -> no aparece en estas sentencias
+        """
+        for s in sentencias:
+            if isinstance(s, Funcion):
+                continue
+            for lista in listas_de_tokens(s):
+                for f in llamadas_en(lista):
+                    if x in self.refs.get(f, set()):
+                        return "leida"
+            if isinstance(s, Simple):
+                if s.clase == "decl":
+                    if x in ids_declarados(s):
+                        return "leida"
+                    continue
+                if _usos(s.tokens, x, s.inicio_expresion()):
+                    return "leida"
+                if s.clase == "asig" and s.destino == x:
+                    return "reasignada"
+                if s.clase == "otra" and x in asignaciones_en(s):
+                    return "leida"
+                continue
+            if any(_usos(lista, x, 0) for lista in listas_de_tokens(s)):
+                return "leida"
+            if declaraciones_en(s) & {x}:
+                return "leida"
+        return "fin"
 
     def _aplicar_sustitucion(self, s, sentencia_previa, x, poseedor, plan):
         texto_eliminado = unir(s.tokens)

@@ -13,10 +13,16 @@ Reglas (Unidad IV. Generación de código objeto):
   - Cuando un valor de 8 bits (AL o AH) debe pasar a ocupar todo AX
     se escribe  MOV AX, AL  o  MOV AX, AH  (en lugar de MOV AH, 0).
 
+  - Relacionales: CMP + salto con los operadores del PDF
+    (EQ, GE, GT, LE, LT, NE) y JMP para el caso falso.
+  - Etiquetas: ET<renglón del triplo>, escritas antes de la instrucción
+    y seguidas de ':'  (p. ej.  ET5:  MOV AX, a).
+
 Además (no viene en la presentación):
-  - Comparaciones: CMP + salto condicional (JL, JG, JLE, JGE, JE, JNE).
-  - Filas TRUE / FALSE / JMP del triplo -> saltos a etiquetas L<fila>.
   - Si hacen falta más de dos temporales a la vez se usan CX y DX.
+  - Al llegar a una etiqueta a la que solo se entra por salto (p. ej. el
+    regreso de una función) se recupera en qué registro quedó cada
+    temporal en el JMP que salta ahí.
 """
 
 import re
@@ -25,7 +31,8 @@ _RE_TEMPORAL = re.compile(r"^T\d+$")
 
 ARITMETICOS = {"+": "ADD", "-": "SUB"}
 MULDIV = ("*", "/", "%")
-RELACIONALES = {"<": "JL", ">": "JG", "<=": "JLE", ">=": "JGE", "==": "JE", "!=": "JNE"}
+RELACIONALES = {"<": "LT", ">": "GT", "<=": "LE", ">=": "GE", "==": "EQ", "!=": "NE"}
+ANCHO_ETIQUETA = 7   # "ET123: " -> las instrucciones quedan alineadas
 
 FAMILIAS = ("A", "B", "C", "D")
 
@@ -49,6 +56,8 @@ class GeneradorCodigoObjeto:
         self.ubicacion = {}      # temporal -> registro donde está su valor
         self.ultima_rel = None   # último operador relacional comparado
         self.ultimo_temp = None  # último temporal definido (para condiciones simples)
+        self.etiqueta_pendiente = None   # etiqueta que lleva la próxima instrucción
+        self.registros_en_salto = {}     # destino -> ubicación de temporales al saltar
 
     # ==========================================================
     # API
@@ -68,18 +77,37 @@ class GeneradorCodigoObjeto:
 
         for idx, fila in enumerate(self.filas):
             for d in etiquetas_por_fila.get(fila.numero, []):
-                self.lineas.append(f"L{d}:")
+                self._poner_etiqueta(f"ET{d}")
+                if idx > 0 and self._es_salto_incondicional(self.filas[idx - 1]):
+                    # Solo se llega aquí por salto: los temporales están
+                    # donde los dejó el JMP que salta a esta fila.
+                    self.ubicacion = dict(self.registros_en_salto.get(d, {}))
             self._traducir(idx, fila)
 
         for d in etiquetas_finales:
-            self.lineas.append(f"L{d}:")
+            self._poner_etiqueta(f"ET{d}")
+        if self.etiqueta_pendiente:
+            self.lineas.append(f"{self.etiqueta_pendiente}:")
         return self.lineas
 
     # ==========================================================
     # Utilidades
     # ==========================================================
     def _emitir(self, instr):
-        self.lineas.append(f"    {instr}")
+        """Escribe una instrucción; si hay etiqueta pendiente, va antes."""
+        prefijo = f"{self.etiqueta_pendiente}:" if self.etiqueta_pendiente else ""
+        self.etiqueta_pendiente = None
+        self.lineas.append(f"{prefijo:<{ANCHO_ETIQUETA}}{instr}")
+
+    def _poner_etiqueta(self, etiqueta):
+        if self.etiqueta_pendiente:
+            # Dos etiquetas seguidas sin instrucción entre ellas
+            self.lineas.append(f"{self.etiqueta_pendiente}:")
+        self.etiqueta_pendiente = etiqueta
+
+    @staticmethod
+    def _es_salto_incondicional(f):
+        return f.operador == "JMP" or f.fuente == "FALSE"
 
     def _destinos_de_salto(self):
         destinos = set()
@@ -165,14 +193,15 @@ class GeneradorCodigoObjeto:
 
         if op == "JMP":
             if str(fte).isdigit():
-                self._emitir(f"JMP L{fte}")
+                self.registros_en_salto.setdefault(int(fte), dict(self.ubicacion))
+                self._emitir(f"JMP ET{fte}")
             else:
                 # p. ej. el JMP de retorno de una función que nunca se llama
-                self.lineas.append(f"    ; fila {f.numero}: JMP sin destino")
+                self._emitir(f"; fila {f.numero}: JMP sin destino")
         elif fte == "TRUE":
             self._salto_verdadero(op)
         elif fte == "FALSE":
-            self._emitir(f"JMP L{op}")
+            self._emitir(f"JMP ET{op}")
         elif op == "=":
             self._asignacion(idx, obj, fte)
         elif op in ARITMETICOS:
@@ -184,7 +213,7 @@ class GeneradorCodigoObjeto:
         elif op in RELACIONALES:
             self._comparacion(idx, op, obj, fte)
         else:
-            self.lineas.append(f"    ; fila {f.numero}: operador '{op}' sin traducción")
+            self._emitir(f"; fila {f.numero}: operador '{op}' sin traducción")
 
     # ---------- = ----------
     def _asignacion(self, idx, obj, fte):
@@ -326,10 +355,10 @@ class GeneradorCodigoObjeto:
             # Condición sin operador relacional: verdadera si es distinta de 0
             reg = self._ubic(self.ultimo_temp) if self.ultimo_temp else "AX"
             self._emitir(f"CMP {reg}, 0")
-            salto = "JNE"
+            salto = "NE"
         else:
             salto = RELACIONALES[self.ultima_rel]
-        self._emitir(f"{salto} L{destino}")
+        self._emitir(f"{salto} ET{destino}")
         self.ultima_rel = None
         self.ubicacion.clear()
 
